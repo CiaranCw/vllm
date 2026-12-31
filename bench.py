@@ -1,5 +1,6 @@
 """Pair two persistent workers using different checkouts and the same workload."""
 
+import gc
 import json
 import os
 import random
@@ -7,21 +8,46 @@ import statistics
 import subprocess
 import sys
 from pathlib import Path
+from time import thread_time_ns
+
+
+def cpu_stores(bench, size, reps=160):
+    from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
+
+    m = CPUOffloadingManager(num_chunks=size)
+    batches = [bench.keys(0, size), bench.keys(size, size)]
+    positions = list(range(64, size * 64 + 1, 64))
+    requests = [bench.ReqContext(f"s{i}") for i in range(reps)]
+    gc.disable()
+    try:
+        start = thread_time_ns()
+        for i, ctx in enumerate(requests):
+            bench.cycle(m, "store", batches[i % 2], positions, ctx)
+        ns = thread_time_ns() - start
+    finally:
+        gc.enable()
+        m.shutdown()
+    return ns / reps
 
 
 def worker():
     import replay
     from vllm.v1.kv_offload.tiering import manager
+    from vllm.v1.kv_offload.tiering.base import TieringOffloadingMetrics
 
     import bench
 
     assert Path(manager.__file__).is_relative_to(Path(os.environ["TREE"]))
+    expected = os.environ["IS_TRIAL"] == "1"
+    assert hasattr(TieringOffloadingMetrics, "PROMOTED_CHUNK_EVICTIONS") == expected
     cfg = replay.config()
     for line in sys.stdin:
         case, size, rep = json.loads(line)
         if case == "schedule":
             row = replay.replay(cfg, "example", 30, size, rep, "main", timing=True)
             result = (row["ns"] / row["requests"], row["trace"])
+        elif case == "cpu_store":
+            result = (cpu_stores(bench, size), "")
         else:
             result = (
                 bench.timed(case, size, "main", {1: 400, 24: 130, 128: 32}[size]),
@@ -55,17 +81,20 @@ def run(n, reverse=False, control=False):
                 HF_HUB_OFFLINE="1",
                 PYTHONPATH=str(root),
                 TREE=str(root),
+                IS_TRIAL=str(int(checkout == "trial")),
                 PYTHONHASHSEED="0",
                 OMP_NUM_THREADS="1",
                 VLLM_LOGGING_LEVEL="ERROR",
+                PYTHONDONTWRITEBYTECODE="1",
             )
             workers[name] = subprocess.Popen(
                 [
                     sys.executable,
                     "-c",
                     (
-                        "import sys; sys.path.insert(0,'helpers'); "
-                        "import runpy; runpy.run_path('bench.py')['worker']()"
+                        "import os,sys,runpy; "
+                        "sys.path.insert(0,'helpers'); "
+                        "runpy.run_path('bench.py')['worker']()"
                     ),
                 ],
                 env=env,
@@ -77,7 +106,15 @@ def run(n, reverse=False, control=False):
             (case, size)
             for case in ("miss", "store", "resident", "promote", "unread")
             for size in (1, 24, 128)
-        ] + [("schedule", 1), ("schedule", 6)]
+        ] + [("schedule", 1), ("schedule", 6), ("cpu_store", 24)]
+        if "--extra" in sys.argv:
+            cases = [
+                ("cpu_store", 24),
+                ("store", 24),
+                ("promote", 24),
+                ("unread", 24),
+                ("schedule", 6),
+            ]
         for case, size in cases:
             for rep in range(-2, n):
                 order = list(workers)

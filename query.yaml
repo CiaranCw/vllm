@@ -2,32 +2,28 @@ evaluation_interval: 1m
 tests:
   - interval: 1m
     input_series:
-      - series: 'vllm:kv_offload_tiering_promoted_chunk_outcomes_total{tier="1:fs",outcome="loaded",engine="0"}'
+      - series: 'vllm:kv_offload_tiering_promoted_chunk_evictions_total{tier="1:fs",ever_used="true",engine="0"}'
         values: '0+3x5'
-      - series: 'vllm:kv_offload_tiering_promoted_chunk_outcomes_total{tier="1:fs",outcome="evicted_unloaded",engine="1"}'
+      - series: 'vllm:kv_offload_tiering_promoted_chunk_evictions_total{tier="1:fs",ever_used="false",engine="1"}'
         values: '0+1x5'
-      - series: 'vllm:kv_offload_tiering_promoted_chunk_outcomes_total{tier="2:obj",outcome="loaded",engine="0"}'
+      - series: 'vllm:kv_offload_tiering_promoted_chunk_evictions_total{tier="2:fs",ever_used="true",engine="0"}'
         values: '0+2x5'
-      - series: 'vllm:kv_offload_tiering_promoted_chunk_outcomes_total{tier="3:fs",outcome="evicted_unloaded",engine="1"}'
+      - series: 'vllm:kv_offload_tiering_promoted_chunk_evictions_total{tier="3:obj",ever_used="false",engine="0"}'
         values: '5+0x5'
-      - series: 'vllm:kv_offload_tiering_promoted_chunk_outcomes_total{tier="4:fs",outcome="evicted_unloaded",engine="0"}'
+      - series: 'vllm:kv_offload_tiering_promoted_chunk_evictions_total{tier="4:fs",ever_used="false",engine="0"}'
         values: '0+2x5'
-      - series: 'vllm:kv_offload_tiering_promoted_chunk_outcomes_total{tier="4:fs",outcome="invalidated",engine="1"}'
-        values: '0+1x5'
-      - series: 'vllm:kv_offload_tiering_promoted_chunk_outcomes_total{tier="4:fs",outcome="reset",engine="0"}'
-        values: '0+1x5'
     promql_expr_test:
       - expr: |
           (
-            sum by (tier) (rate(vllm:kv_offload_tiering_promoted_chunk_outcomes_total{outcome="evicted_unloaded"}[5m]))
-            or 0 * sum by (tier) (rate(vllm:kv_offload_tiering_promoted_chunk_outcomes_total[5m]))
+            sum by (tier) (rate(vllm:kv_offload_tiering_promoted_chunk_evictions_total{ever_used="false"}[5m]))
+            or 0 * sum by (tier) (rate(vllm:kv_offload_tiering_promoted_chunk_evictions_total[5m]))
           )
-          / (sum by (tier) (rate(vllm:kv_offload_tiering_promoted_chunk_outcomes_total[5m])) > 0)
+          / (sum by (tier) (rate(vllm:kv_offload_tiering_promoted_chunk_evictions_total[5m])) > 0)
         eval_time: 5m
         exp_samples:
           - labels: '{tier="1:fs"}'
             value: 0.25
-          - labels: '{tier="2:obj"}'
+          - labels: '{tier="2:fs"}'
             value: 0
           - labels: '{tier="4:fs"}'
-            value: 0.5
+            value: 1

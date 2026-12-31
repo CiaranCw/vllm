@@ -1,35 +1,40 @@
-# Reproduce the KV promotion measurements
+# Reproduce promoted CPU eviction counts
 
-These scripts accompany [vLLM PR #67052](https://github.com/vllm-project/vllm/pull/67052).
-They compare community vLLM before and after adding the promotion counters.
-The inputs are synthetic. No weights, output tokens or run logs are included.
+This directory accompanies [vLLM PR #67052](https://github.com/vllm-project/vllm/pull/67052).
+It checks `vllm:kv_offload_tiering_promoted_chunk_evictions_total{tier, ever_used}`
+against CPU evictions. The requests use synthetic token IDs. The checks run
+locally and do not require access to a serving endpoint.
 
-| Entry point | What it checks |
+| Entry point | Purpose |
 | --- | --- |
-| [run_tests.py](run_tests.py) | The offloading pytest suites with the two upstream logging fixtures |
-| [gpu.py](gpu.py) | Fresh TP=2 engines, per-request token IDs, counters and elapsed time |
-| [warm.py](warm.py) | Repeated rounds in one engine, output digests and recomputed tokens |
-| [bench.py](bench.py) | Paired CPU thread time using the [manager](helpers/bench.py) and [scheduler](helpers/replay.py) |
-| [query.yaml](query.yaml) | The documented PromQL ratio with missing and idle series |
+| [run_tests.py](run_tests.py) | Run the offload suites with two upstream logging fixtures |
+| [run_gpu.sh](run_gpu.sh) and [multi.py](multi.py) | Seed two FS tiers, compare two checkouts, swap tier order and vary batch size |
+| [summarize.py](summarize.py) | Check output digests and counter identities, then summarize per-window data |
+| [bench.py](bench.py) | Compare CPU thread time with [manager workloads](helpers/bench.py) and [scheduler replay](helpers/replay.py) |
+| [memory.py](memory.py) | Measure record sizes and check tracker lifetime |
+| [query.yaml](query.yaml) | Exercise the documented PromQL query on synthetic counters |
 
-## Prepare the checkouts
+## Source revisions
 
-Start in a fresh copy of this directory. Use Bash and Git.
-The names `main` and `trial` identify the base and candidate throughout the scripts.
-The revisions below fix both trees even if the PR or upstream main moves.
+Use Bash from a fresh copy of this directory. The runners expect `main` and
+`trial` as sibling directories. The commands pin both commits and verify the candidate tree.
 
 ```bash
+set -euo pipefail
 export ROOT="$PWD" RUN="$PWD"
-base=67984f11fcb851af104f67a1382d759c176c7a6a
-candidate=014bada3b3a9c4d633d9b5a0403b3cf23bf4675b
+base=051b29b9ed79ed25ddad64805c4afecc90df9502
+candidate=335c06363643135fa075e21451ff51fd1678a21a
+expected_tree=ba157ff894082e6a1d7c0c3b2de8798369ecad34
 checkout_source() {
-  git init -q "$1" &&
-    git -C "$1" fetch --quiet --no-tags --depth=1 "$2" "$3" &&
-    git -C "$1" checkout --quiet --detach FETCH_HEAD &&
-    test "$(git -C "$1" rev-parse HEAD)" = "$3"
+  git init -q "$1"
+  git -C "$1" fetch --quiet --no-tags --depth=1 "$3" "$2"
+  git -C "$1" checkout --quiet --detach FETCH_HEAD
+  test "$(git -C "$1" rev-parse HEAD)" = "$2"
 }
-checkout_source main https://github.com/vllm-project/vllm.git "$base"
-checkout_source trial https://github.com/CiaranCw/vllm.git "$candidate"
+checkout_source main "$base" https://github.com/vllm-project/vllm.git
+checkout_source trial "$candidate" https://github.com/CiaranCw/vllm.git
+test "$(git -C main rev-parse HEAD)" = "$base"
+test "$(git -C trial rev-parse 'HEAD^{tree}')" = "$expected_tree"
 ```
 
 ## Linux GPU environment
@@ -58,104 +63,114 @@ add_extensions main
 add_extensions trial
 ```
 
-### Offloading tests
+## Linux offload tests
 
-Run from the scripts directory. The launcher loads the upstream logging
-fixtures without importing unrelated global model fixtures. Configuration
-tests also need the public `facebook/opt-125m` configuration.
+The launcher loads `caplog_vllm` and `temporary_enable_log_propagate`
+from each checkout's `tests/conftest.py` without loading the global model
+fixtures. Cache the configuration first, then run the two suites offline.
 
 ```bash
+opt_config="$(hf download facebook/opt-125m config.json)"
+test "$(basename "$(dirname "$opt_config")")" = 27dcfa74d334bc871f3234de431e71c6eeba5dd6
 for side in main trial; do
   (
-    cd "$ROOT/$side" || exit 1
-    PYTHONPATH="$PWD" python "$RUN/run_tests.py" --disable-warnings \
-      tests/v1/kv_offload/tiering/{test_tiering_offloading,test_metrics}.py \
+    cd "$ROOT/$side"
+    HF_HUB_OFFLINE=1 PYTHONPATH="$PWD" python "$RUN/run_tests.py" --disable-warnings \
+      tests/v1/kv_offload/tiering/test_tiering_offloading.py \
+      tests/v1/kv_offload/tiering/test_metrics.py \
       tests/v1/kv_offload/cpu/test_manager.py \
-      tests/v1/kv_connector/unit/offloading_connector/{test_metrics,test_worker_metadata,test_tiering_promotions,test_scheduler}.py \
-      tests/v1/kv_offload/tiering/{test_tier_poll_thread,test_backpressure}.py \
+      tests/v1/kv_connector/unit/offloading_connector/test_metrics.py \
+      tests/v1/kv_connector/unit/offloading_connector/test_worker_metadata.py \
+      tests/v1/kv_connector/unit/offloading_connector/test_tiering_promotions.py \
+      tests/v1/kv_connector/unit/offloading_connector/test_scheduler.py \
+      tests/v1/kv_offload/tiering/test_tier_poll_thread.py \
+      tests/v1/kv_offload/tiering/test_backpressure.py \
       tests/v1/kv_offload/test_factory.py \
-      tests/v1/kv_connector/unit/offloading_connector/test_config.py
+      tests/v1/kv_connector/unit/offloading_connector/test_config.py \
+      tests/v1/kv_offload/cpu/policies \
+      tests/v1/kv_offload/cpu/test_retention.py
   )
 done
 ```
 
-### Fresh engines
+## GPU workloads
+
+Run from the scripts directory. Start with empty output directories by
+using a fresh workspace. The driver creates `writer`, `A`, `B` and `gpu`.
+It needs a filesystem supporting hard links. The measured FS tiers are
+read-only. Cache the public model before disconnecting from the network.
 
 ```bash
-export ROOT="$PWD" RUN="$PWD" MODEL=Qwen/Qwen2.5-0.5B-Instruct
-export CUDA_VISIBLE_DEVICES=0,1 VLLM_BATCH_INVARIANT=1
-export VLLM_ENABLE_V1_MULTIPROCESSING=0 VLLM_USE_FLASHINFER_SAMPLER=0
-export OMP_NUM_THREADS=1 PYTHONHASHSEED=0
-for pair in "3 trial main" "3 main trial" "0 main trial" "1 trial main" "2 main trial"; do
-  read -r seed first second <<< "$pair"
-  for side in "$first" "$second"; do
-    (cd "$ROOT/$side" && PYTHONPATH="$PWD" python "$RUN/gpu.py" 2 6 "$seed")
-  done
+export MODEL=Qwen/Qwen2.5-0.5B-Instruct
+bash run_gpu.sh
+python summarize.py gpu
+```
+
+- The writer creates two disjoint sets of 12 prefixes with 24 chunks each.
+  Each process uses TP=2, 48 GPU blocks, 64 tokens per block and eager
+  execution. The writer uses a 96 MB CPU tier and the readers use 24 MB.
+- A window resets the GPU and CPU caches, replays 12 prompts from each
+  source and ends with three cold prompts. Each prompt has 1,537 input
+  tokens and eight greedy output tokens. The cold prompts displace the
+  promoted copies. Seed −1 warms each configuration and is excluded.
+- The four comparison engines run in candidate, base, base, candidate order.
+  Match windows by seed and batch sizes. A fifth reader reverses the tier
+  order. The final reader rotates six batch combinations across six seeds.
+  Changing the group size changes the requests submitted together, leaving
+  `max_num_seqs` at its default.
+- Timing sums the generate calls, excluding engine startup, cache resets,
+  metric collection and output checks. Each window records the digest of
+  all output token IDs sorted by request key. Variability includes scheduler
+  decisions, FS access and engine order.
+- For each source, the two eviction labels should add up to the slots read.
+  Here one physical slot is 786,432 bytes. The slots with demand times 64
+  should equal external prompt tokens. These checks rely on one request
+  per prefix and full displacement in this workload. They do not apply
+  to arbitrary traffic, reuse across requests or measurements spanning resets.
+
+## CPU and memory
+
+Use a separate copy of the source setup and a shared `.venv` with the
+appropriate PyTorch, vLLM and test dependencies for your platform.
+Use CPython 3.13.18 to match the measurements. Download the configuration
+before the workers start in offline mode.
+
+```bash
+source .venv/bin/activate
+hf download Qwen/Qwen2.5-0.5B-Instruct config.json --revision 7ae557604adf67be50417f59c2c2f167def9a775
+export HF_HUB_OFFLINE=1 VLLM_NO_USAGE_STATS=1 OMP_NUM_THREADS=1
+python bench.py 32 > ab.jsonl
+python bench.py 32 --control > aa.jsonl
+python bench.py 32 --reverse > ba.jsonl
+python bench.py 32 --extra --reverse > revba.jsonl
+python bench.py 32 --extra --control --reverse > revaa.jsonl
+python bench.py 32 --extra > revab.jsonl
+python bench.py <(cat ab.jsonl ba.jsonl)
+python bench.py aa.jsonl
+python bench.py <(cat revba.jsonl revab.jsonl)
+python bench.py revaa.jsonl
+for side in main trial; do
+  (cd "$side" && PYTHONPATH="$PWD" VLLM_TARGET_DEVICE=cpu python "$RUN/memory.py" "$side")
 done
 ```
 
-Each process creates an offline engine and its own FS directory. Each run generates eight tokens for 48 synthetic requests in batches of six. The clock excludes engine construction. The wall-time change is computed per pair. The CPU value is parent-thread time.
+Two independent processes interleave identical inputs after two warmups
+per case. `--reverse` reverses worker startup and changes the interleaving
+seed. `--control` runs two base workers. `--extra` repeats five cases.
+The scheduler is real and worker completions are simulated. The driver
+checks scheduling traces and times only scheduling and output processing
+in the scheduler replay. The summary prints the case, size, pair count,
+median base µs, median difference in µs, median percentage change and
+a 95% paired percentile interval from 4,000 resamples.
 
-Compare the `RESULT` JSON records by pair, including both runs with seed 3.
-Compare `ids` in request order. For each candidate run check that `loaded` plus
-`evicted_unloaded` equals `promoted_chunks`. Missing counts mean zero.
-The relative time change is `100 * (trial_wall / main_wall - 1)` percent.
-Cache activity and timing depend on the order of asynchronous completions.
+The memory check measures 100,000 residency records with a shared integer
+ID to isolate object size. It excludes KV tensors and policy structures.
+It also creates 1,000 two-tier trackers, drains stats on each and counts
+weak references still alive after a collection. This measures object lifetime
+when an application repeatedly creates and destroys trackers.
 
-### Warmed engines
-
-The earlier warmed experiment used the preceding base commit. The following
-commands create two **additional** trees under `warm-run` and copy just the
-five changed Python files onto its candidate. Those files were unchanged
-between the two base commits. Keep the same GPU environment as above.
-
-```bash
-(
-  set -e
-  older=dabe2a512f5d57022c129a61c67e48a7ddb8c6ad
-  mkdir warm-run
-  cd warm-run
-  export ROOT="$PWD"
-  checkout_source main https://github.com/vllm-project/vllm.git "$older"
-  checkout_source trial https://github.com/vllm-project/vllm.git "$older"
-  for file in vllm/v1/kv_offload/tiering/{base,manager,spec}.py \
-      tests/v1/kv_connector/unit/offloading_connector/test_metrics.py \
-      tests/v1/kv_offload/tiering/test_tiering_offloading.py; do
-    cmp "main/$file" "$RUN/main/$file"
-    cp "$RUN/trial/$file" "trial/$file"
-  done
-  add_extensions main
-  add_extensions trial
-  i=0
-  for side in main trial trial main; do
-    (cd "$side" && PYTHONPATH="$PWD" python "$RUN/warm.py" "$i")
-    i=$((i+1))
-  done
-)
-```
-
-For each seed compare blocks 0 and 1, then 3 and 2, with the base first in
-each comparison. Exclude seed −1, which warms each engine. Check output digests
-and token counts separately.
-
-## CPU replay and PromQL
-
-Use the original `main` and `trial` trees. Run the CPU replay with a shared
-`.venv` containing vLLM's dependencies and test dependencies for your platform.
-The workers import each checkout directly. The scheduler is real and the worker
-completions are simulated. Download the public model configuration before the
-offline run. Run `python bench.py 1` first for a quick check of all 17 cases.
+The query check is independent of Python and the source checkouts.
 
 ```bash
-.venv/bin/hf download Qwen/Qwen2.5-0.5B-Instruct config.json --revision 7ae557604adf67be50417f59c2c2f167def9a775
-.venv/bin/python bench.py 32 > first.jsonl
-.venv/bin/python bench.py 32 --reverse > second.jsonl
-.venv/bin/python bench.py 32 --control > control.jsonl
-.venv/bin/python bench.py <(cat first.jsonl second.jsonl)
-.venv/bin/python bench.py control.jsonl
+promtool test rules query.yaml
 ```
-
-The summary reports the case, size, pair count, median base microseconds, median delta in microseconds, median percentage delta and a paired percentile interval from 4,000 resamples. The query test uses synthetic counter series and covers missing outcomes and tiers with no activity.
-
-Run `promtool test rules query.yaml` separately with Prometheus 3.17.0.
-This check only needs the YAML file.
